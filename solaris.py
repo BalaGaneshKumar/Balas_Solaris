@@ -363,7 +363,19 @@ FILE_LOCATIONS = {
 }
 
 
-@app.route(BASE + "/<path:filename>")
+from werkzeug.routing import PathConverter
+
+
+class _StaticPathConverter(PathConverter):
+    # Same as <path:...> but never matches api/..., power-on or shutdown,
+    # so Flask's normal routing answers those (405 on a wrong method).
+    regex = r"(?!(?:api/|power-on$|shutdown$))[^/].*?"
+
+
+app.url_map.converters["staticpath"] = _StaticPathConverter
+
+
+@app.route(BASE + "/<staticpath:filename>")
 def static_files(filename):
     if filename in FILE_LOCATIONS:
         return send_from_directory(FILE_LOCATIONS[filename], filename)
