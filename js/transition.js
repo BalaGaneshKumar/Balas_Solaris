@@ -753,6 +753,11 @@
     nodeEl.style.width = `${nodeRect.width}px`;
     nodeEl.style.height = `${nodeRect.height}px`;
     nodeEl.style.transform = 'none';
+    // The sun icon's round box clips its glow: .sun-flare reaches about 196px
+    // from the sun's centre, wider than this box, and the clipped edge shows
+    // as a faint ring during the flight. Let the sun's glow show in full while
+    // it flies, like the real Home sun. The planets keep their clip.
+    if (nativeSlotKey === 'home') nodeEl.style.overflow = 'visible';
     void nodeEl.offsetWidth; // lock the snap in before animating
 
     const ease = `${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`;
