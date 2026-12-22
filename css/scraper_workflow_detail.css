@@ -175,6 +175,13 @@
 .wfd-act-retry:hover { box-shadow: 0 .5em 1.5em -.5em rgba(28,111,176,0.6); }
 .wfd-act-retry:active { box-shadow: 0 .3em 1em -.5em rgba(28,111,176,0.6); }
 
+.wfd-act-pass {
+  background: linear-gradient(0deg, #1f7a4a 0%, #6fd6a0 100%);
+  box-shadow: 0 .7em 1.5em -.5em rgba(31,122,74,0.6);
+}
+.wfd-act-pass:hover { box-shadow: 0 .5em 1.5em -.5em rgba(31,122,74,0.6); }
+.wfd-act-pass:active { box-shadow: 0 .3em 1em -.5em rgba(31,122,74,0.6); }
+
 .wfd-act-hold {
   background: linear-gradient(0deg, #a06a08 0%, #fbbf24 100%);
   box-shadow: 0 .7em 1.5em -.5em rgba(160,106,8,0.6);

@@ -59,6 +59,11 @@ REQUIRED_FIELDS = ['title', 'company', 'location', 'link', 'description']
 # accidentally burn a large chunk of JSearch's 200-calls/month free tier
 # (an Adzuna-style run can hit 50+ calls for comparison).
 JSEARCH_MAX_CYCLES = 3
+# A 429 whose message says "Too many requests" is a rate limit: wait, then
+# call again (Bala's rule: 120 s, 3 retries). A 429 about the subscription
+# quota is NOT waited out (Pass is offered instead); any other 429 fails.
+JSEARCH_RATE_LIMIT_COOLDOWN_SECONDS = 120
+JSEARCH_RATE_LIMIT_RETRIES = 3
 
 # JobsPipe: 1 credit = 1 job RETURNED, not 1 credit per call — so cost is
 # controlled directly by the per-call limit, not by a cycle count. Free
@@ -234,7 +239,7 @@ def _normalize_jobspipe(raw_job, keyword, location):
 # ---------------------------------------------------------------------------
 # Main run loop
 # ---------------------------------------------------------------------------
-def _skip_to_validation(workflow_id, data, start_index):
+def _skip_to_validation(workflow_id, data, start_index, reason='JSearch monthly quota exhausted'):
     """Called when JSearch's monthly quota runs out mid-run. Marks every
     not-yet-attempted Fetching stage from start_index onward 'completed'
     (not 'failed' — nothing went wrong with them, they just weren't run)
@@ -265,7 +270,7 @@ def _skip_to_validation(workflow_id, data, start_index):
         validation_idx = start_index
     data['current_stage_index'] = validation_idx
     ws.save_workflow(data)
-    _activity(workflow_id, 'JSearch monthly quota exhausted — skipped ' + str(skipped_count) +
+    _activity(workflow_id, reason + ' — skipped ' + str(skipped_count) +
                ' remaining fetch stage(s), proceeding to Validation with the jobs already collected')
     return validation_idx
 
@@ -326,6 +331,7 @@ def _run_workflow_stages(workflow_id, data):
         ws.save_workflow(data)
 
         quota_skip = False
+        quota_reason = 'JSearch monthly quota exhausted'
         try:
             if name == 'Create order':
                 if data.get('kind') == 'descriptor':
@@ -339,6 +345,25 @@ def _run_workflow_stages(workflow_id, data):
                     return  # stopped mid-stage (hold/cancel/revoke)
                 if result == 'quota_exceeded':
                     quota_skip = True
+                elif result == 'quota_429':
+                    # Jobs were already collected: keep them and carry on
+                    # to Validation (run still ends Completed); the log
+                    # now says it was a 429, not assuming "monthly quota".
+                    quota_skip = True
+                    quota_reason = 'JSearch returned HTTP 429'
+                elif result == 'quota_429_failed':
+                    detail = data.pop('_429_detail', '') or (data.get('failed_by_429') or {}).get('message', '')
+                    signal = _get_control(workflow_id)
+                    if signal in ('hold', 'cancel', 'revoke'):
+                        data.pop('failed_by_429', None)  # a stop request wins, same as the except handler below
+                        _handle_stop(workflow_id, data, signal, i)
+                        return
+                    stage['status'] = 'failed'
+                    data['status'] = 'failed'
+                    data['current_stage_index'] = i
+                    ws.save_workflow(data)
+                    _activity(workflow_id, 'Stage "' + name + '" FAILED: ' + detail[:150])
+                    return
 
             elif stage.get('type') == 'descriptor':
                 if not _run_descriptor_stage(workflow_id, data, stage):
@@ -401,7 +426,7 @@ def _run_workflow_stages(workflow_id, data):
             # broken in the pipeline diagram. The log line already records
             # that this and the following stages were skipped, and why.
             stage['status'] = 'completed'
-            i = _skip_to_validation(workflow_id, data, i + 1)
+            i = _skip_to_validation(workflow_id, data, i + 1, quota_reason)
             continue
 
         stage['status'] = 'completed'
@@ -480,6 +505,18 @@ def _run_fetch_stage_adzuna(workflow_id, data, stage):
     return True
 
 
+def _cooldown_wait(workflow_id, seconds):
+    """Waits `seconds` in 1-second steps so Hold/Cancel/Revoke still work
+    during a cooldown. Returns the stop signal if one arrives, else None."""
+    end = time.time() + seconds
+    while time.time() < end:
+        signal = _get_control(workflow_id)
+        if signal in ('hold', 'cancel', 'revoke'):
+            return signal
+        time.sleep(1)
+    return None
+
+
 def _run_fetch_stage_jsearch(workflow_id, data, stage):
     kw, loc = stage['keyword'], stage['location']
 
@@ -505,11 +542,43 @@ def _run_fetch_stage_jsearch(workflow_id, data, stage):
         # this one (e.g. resuming a previously-interrupted run in the same
         # month). Caught here specifically so it can skip ahead instead of
         # failing the whole workflow like any other API error would.
-        try:
-            page_result = _fetch_jsearch_page(query, cursor)
-        except JSearchQuotaExceeded as e:
-            _wflog(workflow_id, str(e))
-            return 'quota_exceeded'
+        rate_retries_used = 0
+        while True:
+            try:
+                page_result = _fetch_jsearch_page(query, cursor)
+                break
+            except JSearchQuotaExceeded as e:
+                _wflog(workflow_id, str(e))
+                kind = getattr(e, 'kind', 'other')
+                if kind == 'rate_limit' and rate_retries_used < JSEARCH_RATE_LIMIT_RETRIES:
+                    rate_retries_used += 1
+                    _activity(workflow_id, 'JSearch rate limit (HTTP 429, too many requests) - waiting ' +
+                              str(JSEARCH_RATE_LIMIT_COOLDOWN_SECONDS) + ' s before retry ' +
+                              str(rate_retries_used) + ' of ' + str(JSEARCH_RATE_LIMIT_RETRIES))
+                    signal = _cooldown_wait(workflow_id, JSEARCH_RATE_LIMIT_COOLDOWN_SECONDS)
+                    if signal:
+                        _handle_stop(workflow_id, data, signal, data['current_stage_index'])
+                        return False
+                    continue
+                if not ws.temp_load(workflow_id):
+                    # Nothing collected in this whole run yet: skipping ahead
+                    # would just push an empty run through the pipeline and
+                    # show it as a clean Completed, so the stage loop marks
+                    # the run Failed. ONLY a subscription-limit 429 gets the
+                    # failed_by_429 field (the Pass button and pass_workflow
+                    # check it); a rate limit that never cleared, or any other
+                    # 429, fails with Retry only.
+                    if kind == 'subscription':
+                        data['failed_by_429'] = {
+                            'stage_index': data['current_stage_index'],
+                            'message': str(e)[:200],
+                        }
+                    else:
+                        data['_429_detail'] = str(e)[:200]
+                    return 'quota_429_failed'
+                return 'quota_429'
+        if rate_retries_used:
+            _wflog(workflow_id, 'JSearch accepted the call after ' + str(rate_retries_used) + ' cooldown retry(ies)')
 
         page_data = page_result.get('data', {}) or {}
         raw_jobs = page_data.get('jobs', [])
@@ -874,6 +943,7 @@ def cancel_workflow(workflow_id):
         # rewrites state instead of depending on a thread to act on a
         # flag.
         data['status'] = 'cancelled'
+        data.pop('failed_by_429', None)
         idx = data.get('current_stage_index', 0)
         stages = data.get('stages', [])
         # The stage this workflow was on when it stopped could be
@@ -896,12 +966,45 @@ def retry_workflow(workflow_id):
     if not data or data['status'] not in ('hold', 'failed'):
         return False
     data['status'] = 'in_progress'
+    data.pop('failed_by_429', None)
     idx = data['current_stage_index']
     if idx < len(data['stages']):
         data['stages'][idx]['status'] = 'not_started'
     ws.save_workflow(data)
     _activity(workflow_id, 'Retry requested — resuming from stage "' +
                (data['stages'][idx]['name'] if idx < len(data['stages']) else '?') + '"')
+    start_workflow(workflow_id)
+    return True
+
+def pass_workflow(workflow_id):
+    """Pass button (JSearch workflow detail only): lets a run that FAILED
+    because of a JSearch 429 skip the failed fetch stage and carry on to
+    Validation with whatever was already collected. Refuses (returns
+    False, nothing changed) unless every one of these holds: the run is
+    'failed', it is a JSearch Scraper run, it carries the failed_by_429
+    field (set only by the 429 path in _run_fetch_stage_jsearch — runs
+    saved before this field existed, and every other kind of failure such
+    as Revoke or a generic error, do not have it) and that field points
+    at the stage that is actually the failed fetch stage."""
+    data = ws.load_workflow(workflow_id)
+    if not data or data.get('status') != 'failed':
+        return False
+    if data.get('portal') != 'JSearch' or data.get('kind') == 'descriptor':
+        return False
+    info = data.get('failed_by_429')
+    if not isinstance(info, dict):
+        return False
+    idx = info.get('stage_index')
+    stages = data.get('stages', [])
+    if not isinstance(idx, int) or idx != data.get('current_stage_index') or idx >= len(stages):
+        return False
+    if stages[idx].get('type') != 'fetch' or stages[idx].get('status') != 'failed':
+        return False
+    stages[idx]['status'] = 'completed'
+    data.pop('failed_by_429', None)
+    data['status'] = 'in_progress'  # set before saving so a second click is refused
+    _activity(workflow_id, 'Pass requested — skipping failed stage "' + stages[idx]['name'] + '"')
+    _skip_to_validation(workflow_id, data, idx + 1, 'Pass pressed after JSearch HTTP 429')
     start_workflow(workflow_id)
     return True
 
@@ -918,6 +1021,7 @@ def reset_workflow(workflow_id):
             s.pop('total_count', None)
     data['current_stage_index'] = 0
     data['status'] = 'hold'
+    data.pop('failed_by_429', None)
     data['started_at'] = None
     ws.temp_cleanup(workflow_id)
     ws.save_workflow(data)
