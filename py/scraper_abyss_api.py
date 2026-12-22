@@ -26,7 +26,9 @@ Routes (relative to that prefix):
 
     POST /workflow-action
         Body: {workflow_id, action}  — action is one of
-        hold/cancel/revoke/retry/reset. Returns {"ok": bool}.
+        hold/cancel/revoke/retry/reset/pass. Returns {"ok": bool}.
+        "pass" is only accepted for a JSearch run that failed on a 429
+        (see workflow_engine.pass_workflow); anything else gives ok:false.
 
     GET /workflow-list
         Returns {"workflows": [...]} — same shape workflow_store.
@@ -158,6 +160,8 @@ def workflow_action():
             result = we.retry_workflow(wf_id)
         elif action == "reset":
             result = we.reset_workflow(wf_id)
+        elif action == "pass":
+            result = we.pass_workflow(wf_id)
         return jsonify({"ok": result})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)[:120]}), 500

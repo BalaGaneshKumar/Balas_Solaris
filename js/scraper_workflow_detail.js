@@ -58,7 +58,8 @@
     retry:  'Retry this workflow from the last saved point?',
     cancel: 'Cancel this workflow? The process will stop immediately.',
     revoke: "Force kill this workflow immediately? This will fail the workflow and lose the current stage's progress (emergency stop).",
-    reset:  'Reset this workflow? This clears all progress and moves it to Hold — press Retry afterward to start over.'
+    reset:  'Reset this workflow? This clears all progress and moves it to Hold — press Retry afterward to start over.',
+    pass:   'Pass this failed JSearch stage? It will be skipped and the workflow continues to Validation with the jobs already collected (none, if the run fetched 0 jobs).'
   };
 
   function esc(s) {
@@ -242,7 +243,8 @@
       cancel: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><line x1="6" y1="6" x2="18" y2="18"></line></svg>',
       revoke: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><line x1="9" y1="9" x2="15" y2="15"></line><line x1="15" y1="9" x2="9" y2="15"></line></svg>',
       hold: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="5" width="4" height="14" rx="1"></rect><rect x="14" y="5" width="4" height="14" rx="1"></rect></svg>',
-      reset: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"></path><path d="M3 4v5h5"></path></svg>'
+      reset: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"></path><path d="M3 4v5h5"></path></svg>',
+      pass: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4l10 8-10 8z"></path><line x1="19" y1="5" x2="19" y2="19"></line></svg>'
     };
 
     function wfdRenderActions(w) {
@@ -253,7 +255,15 @@
       } else if (s === 'in_progress') {
         buttons = wfdBtn('hold', 'Hold') + wfdBtn('cancel', 'Cancel') + wfdBtn('revoke', 'Revoke');
       } else if (s === 'hold' || s === 'failed') {
-        buttons = wfdBtn('retry', 'Retry') + wfdBtn('cancel', 'Cancel') + wfdBtn('revoke', 'Revoke') + wfdBtn('reset', 'Reset');
+        buttons = wfdBtn('retry', 'Retry');
+        // Pass: only a JSearch run that failed on a 429 carries
+        // failed_by_429 (set by py/workflow_engine.py); older runs and
+        // every other kind of failure don't, so no button. The server
+        // refuses Pass in those cases too (pass_workflow).
+        if (s === 'failed' && w.portal === 'JSearch' && w.failed_by_429) {
+          buttons += wfdBtn('pass', 'Pass');
+        }
+        buttons += wfdBtn('cancel', 'Cancel') + wfdBtn('revoke', 'Revoke') + wfdBtn('reset', 'Reset');
       } else {
         buttons = '<span class="wfd-no-actions">No actions available.</span>';
       }
