@@ -206,18 +206,32 @@ def _wf_path(workflow_id):
 
 def save_workflow(data):
     data['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ')
-    with open(_wf_path(data['workflow_id']), 'w') as f:
+    # Write a side file, then swap it in, so a reader never sees a half-written one.
+    path = _wf_path(data['workflow_id'])
+    tmp = path + '.' + str(threading.get_ident()) + '.tmp'
+    with open(tmp, 'w') as f:
         json.dump(data, f, indent=2)
+    for _ in range(50):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # Windows: a reader has the file open right now
+            time.sleep(0.02)
+    os.replace(tmp, path)
 
 def load_workflow(workflow_id):
     path = _wf_path(workflow_id)
     if not os.path.exists(path):
         return None
-    try:
-        with open(path, 'r') as f:
-            return json.load(f)
-    except Exception:
-        return None
+    for _ in range(50):
+        try:
+            with open(path, 'r') as f:
+                return json.load(f)
+        except PermissionError:  # Windows: the file is being swapped right now
+            time.sleep(0.02)
+        except Exception:
+            return None
+    return None
 
 def list_workflows():
     out = []

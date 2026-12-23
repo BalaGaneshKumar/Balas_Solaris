@@ -444,6 +444,7 @@ def _handle_stop(workflow_id, data, signal, stage_index):
         _activity(workflow_id, 'Workflow held — resumable from current cycle')
     elif signal == 'cancel':
         data['status'] = 'cancelled'
+        ws.temp_cleanup(workflow_id)  # a cancelled run cannot be resumed
         for j in range(stage_index, len(data['stages'])):
             if data['stages'][j]['status'] == 'in_progress':
                 data['stages'][j]['status'] = 'not_started'
@@ -956,6 +957,7 @@ def cancel_workflow(workflow_id):
         if idx < len(stages) and stages[idx].get('status') in ('in_progress', 'failed'):
             stages[idx]['status'] = 'not_started'
         ws.save_workflow(data)
+        ws.temp_cleanup(workflow_id)  # a cancelled run cannot be resumed
         _activity(workflow_id, 'Workflow cancelled — stopped immediately')
 
 def revoke_workflow(workflow_id):
