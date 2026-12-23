@@ -208,15 +208,49 @@
     return params.toString();
   }
 
+  // The status filter the current list was loaded with.
+  var joListFilter = { status: [], op: 'or' };
+
+  function joMatchesStatusFilter(status) {
+    if (!joListFilter.status.length) return true;
+    var listed = joListFilter.status.indexOf(status) !== -1;
+    return joListFilter.op === 'not' ? !listed : listed;
+  }
+
+  // Redraws one job after its status changed. A job that no longer matches the
+  // filter leaves the list; undo puts it back where it was.
+  function joApplyStatusChange($, content, job, change) {
+    var at = joJobs.indexOf(job);
+    if (joMatchesStatusFilter(job.status)) {
+      if (at === -1) {
+        joJobs.splice(change.index, 0, job);
+        joSelectedId = job.id;
+        joPage = Math.floor(change.index / PAGE_SIZE) + 1;
+        joRenderList($, content);
+        return;
+      }
+      joRenderDetail($, content, job.id);
+      var tags = content.querySelector('.jo-card[data-job-id="' + job.id + '"] .jo-card-tags');
+      if (tags) tags.innerHTML = joBadgeHtml(job);
+    } else if (at !== -1) {
+      joJobs.splice(at, 1);
+      var next = joJobs[Math.min(at, joJobs.length - 1)];
+      joSelectedId = next ? next.id : null;
+      joRenderList($, content);
+    }
+  }
+
   function joLoad($, content) {
     var reloadBtn = content.querySelector('#jo-btn-reload');
     if (reloadBtn) reloadBtn.classList.add('jo-spinning');
 
     var qs = joBuildQuery($, content);
+    var asked = new URLSearchParams(qs);
     fetch(API + '/jobodyssey-load' + (qs ? '?' + qs : ''))
       .then(function (r) { return r.json(); })
       .then(function (d) {
         joJobs = (d && d.jobs) || [];
+        joListFilter = { status: (asked.get('status') || '').split(',').filter(Boolean), op: asked.get('statusOp') || 'or' };
         joStats = (d && d.stats) || {};
         joFilterOptions = (d && d.filterOptions) || { portals: [], locations: [] };
         joPage = 1;
@@ -612,14 +646,14 @@
         .then(function (r) { return r.json(); })
         .then(function (res) {
           if (!res || !res.ok) return;
+          var index = joJobs.indexOf(job);
           job.status = newStatus;
-          // re-render just this job's badges/buttons + its list card, no full reload
-          joRenderDetail($, content, jobId);
-          var listCard = content.querySelector('.jo-card[data-job-id="' + jobId + '"] .jo-card-tags');
-          if (listCard) listCard.innerHTML = joBadgeHtml(job);
+          var change = { jobId: job.id, job: job, index: index, prevStatus: prevStatus, title: job.title, company: job.company };
+          // re-render in place, no full reload
+          joApplyStatusChange($, content, job, change);
           joRenderStats(content); // counts shift between status buckets
 
-          joLastStatusChange = { jobId: job.id, prevStatus: prevStatus, title: job.title, company: job.company };
+          joLastStatusChange = change;
           joShowUndo($, content, job, prevStatus, newStatus);
           joLogPush(logBtn, content, (job.company || 'Job') + ' — ' + (job.title || '') + ' moved to ' + joLabel(newStatus));
 
@@ -671,11 +705,10 @@
         .then(function (r) { return r.json(); })
         .then(function (res) {
           if (!res || !res.ok) return;
-          var job = joJobs.find(function (j) { return String(j.id) === String(change.jobId); });
-          if (job) job.status = change.prevStatus;
-          joRenderDetail($, content, change.jobId);
-          var listCard = content.querySelector('.jo-card[data-job-id="' + change.jobId + '"] .jo-card-tags');
-          if (listCard && job) listCard.innerHTML = joBadgeHtml(job);
+          // prefer the listed copy (the list may have been reloaded since)
+          var job = joJobs.find(function (j) { return String(j.id) === String(change.jobId); }) || change.job;
+          job.status = change.prevStatus;
+          joApplyStatusChange($, content, job, change);
           joRenderStats(content);
           joLogPush(logBtn, content, (change.company || 'Job') + ' — ' + (change.title || '') + ' undone back to ' + joLabel(change.prevStatus));
           joLastStatusChange = null;
