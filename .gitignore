@@ -10,3 +10,5 @@ logs/
 # Keys: ignore everything in vault except the template
 vault/*
 !vault/env.example
+
+# one-click pipeline test
